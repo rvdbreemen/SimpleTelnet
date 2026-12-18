@@ -39,6 +39,7 @@ SimpleTelnet<MAX_CLIENTS>::SimpleTelnet(uint16_t port)
   memset(_attemptIp, 0, sizeof(_attemptIp));
   memset(_writeErrors, 0, sizeof(_writeErrors));
   memset(_txDropped, 0, sizeof(_txDropped));
+  memset(_dropToEol, 0, sizeof(_dropToEol));
   memset(_inputBuf, 0, sizeof(_inputBuf));
 }
 
@@ -239,6 +240,51 @@ size_t SimpleTelnet<MAX_CLIENTS>::write(const uint8_t* buf, size_t size) {
   for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
     if (!_clientActive[i]) continue;
     const size_t sent = _writeToClient(i, buf, size);
+    if (sent > best) best = sent;
+  }
+  return best;
+}
+
+// -------------------------------------------------------------------------
+// writeWholeLines — line-atomic broadcast (GH #715, see the header)
+// -------------------------------------------------------------------------
+template<uint8_t MAX_CLIENTS>
+size_t SimpleTelnet<MAX_CLIENTS>::writeWholeLines(const uint8_t* buf, size_t size) {
+  if (_connectedCount == 0 || buf == nullptr || size == 0) return 0;
+
+  size_t best = 0;
+  for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
+    if (!_clientActive[i]) continue;
+    const uint8_t* p = buf;
+    size_t n = size;
+    if (_dropToEol[i]) {
+      // Still inside a line this client lost its start of: skip through its '\n'.
+      const uint8_t* nl = static_cast<const uint8_t*>(memchr(p, '\n', n));
+      if (nl == nullptr) { _txDropped[i] += (uint32_t)n; continue; }
+      const size_t skip = (size_t)(nl - p) + 1;
+      _txDropped[i] += (uint32_t)skip;
+      _dropToEol[i] = false;
+      p += skip;
+      n -= skip;
+      if (n == 0) continue;
+    }
+    const bool endsLine = (p[n - 1] == '\n');
+    const size_t room = _clients[i].availableForWrite();
+    if (room > 0 && room < n) {
+      // Not enough room for the whole piece: drop it rather than cut it.
+      _txDropped[i] += (uint32_t)n;
+      _dropToEol[i] = !endsLine;
+      continue;
+    }
+    // room >= n: fits without blocking. room == 0: normal blocking write, which
+    // keeps the dead-peer detection of _writeToClient (0 bytes -> write error).
+    const size_t sent = _writeToClient(i, p, n);
+    if (sent > 0 && sent < n) {
+      // Cut anyway (buffer freed only partly while blocking): end the half line
+      // so the next line does not glue onto it, and skip the rest of this one.
+      _clients[i].write(reinterpret_cast<const uint8_t*>("\r\n"), 2);
+      _dropToEol[i] = !endsLine;
+    }
     if (sent > best) best = sent;
   }
   return best;
@@ -463,6 +509,7 @@ void SimpleTelnet<MAX_CLIENTS>::_connectClient(uint8_t idx, WiFiClient& c) {
   _extractIP(_clients[idx].remoteIP(), _ip[idx], sizeof(_ip[idx]));
   _clientActive[idx] = true;
   _writeErrors[idx] = 0;
+  _dropToEol[idx] = false;
   _connectedCount++;
   _drainClient(idx);                           // flush telnet negotiation
   if (_onConnect) _onConnect(_ip[idx]);
