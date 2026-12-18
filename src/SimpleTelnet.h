@@ -307,6 +307,19 @@ class SimpleTelnet : public Stream {
    */
   virtual size_t write(const uint8_t* buf, size_t size) override;
 
+  /**
+   * @brief Line-atomic broadcast for a byte stream that is cut at line ends.
+   *
+   * Like write(), but a client whose TCP send buffer cannot take the whole
+   * buffer gets none of it, and then nothing until the next '\n', so a slow
+   * client loses whole lines instead of getting two half lines glued together
+   * (GH #715). Pass buffers that end at a '\n' where possible. A client with
+   * no send space at all still goes through the normal blocking write, so a
+   * dead peer is still detected and dropped. Skipped bytes count in txDropped.
+   * @return the most bytes any single client accepted.
+   */
+  size_t writeWholeLines(const uint8_t* buf, size_t size);
+
   using Print::write;
 
   /**
@@ -405,6 +418,7 @@ class SimpleTelnet : public Stream {
   char        _attemptIp[SIMPLETELNET_IP_LEN];  // last rejected IP
   uint8_t     _writeErrors[MAX_CLIENTS];        // consecutive write failures
   uint32_t    _txDropped[MAX_CLIENTS];          // bytes the TCP stack never took
+  bool        _dropToEol[MAX_CLIENTS];          // writeWholeLines: skip until the next '\n'
 
   uint8_t     _connectedCount;
   uint16_t    _port;
