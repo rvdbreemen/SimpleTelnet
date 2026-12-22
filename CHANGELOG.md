@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every slot is taken, so two clients from one address each keep a slot.
 
 ### Fixed
+- `writeWholeLines()` now collects a line before it sends it. It used to pass every
+  piece on, so a line that arrived in pieces (the normal case behind a serial
+  port) could still be cut and glued to the next one, and many small segments
+  filled the lwIP segment queue. A client that takes nothing no longer blocks
+  the caller for the full keep-alive interval: 20 ms per write at most, and it is
+  dropped after 10 s without progress.
 - `write()` no longer discards the tail of a short write while reporting the
   full count. On ESP8266 a partial write is the normal result once the lwIP
   send buffer fills, and the unwritten remainder was dropped silently, so a

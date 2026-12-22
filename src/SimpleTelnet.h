@@ -47,6 +47,18 @@
 #ifndef SIMPLETELNET_MAX_WRITE_ERRORS
   #define SIMPLETELNET_MAX_WRITE_ERRORS  3
 #endif
+#ifndef SIMPLETELNET_TX_LINE_LEN
+  #define SIMPLETELNET_TX_LINE_LEN     128   // writeWholeLines: longest line sent in one piece
+#endif
+#ifndef SIMPLETELNET_LINE_IDLE_MS
+  #define SIMPLETELNET_LINE_IDLE_MS    20    // writeWholeLines: send text without a line end after this
+#endif
+#ifndef SIMPLETELNET_LINE_WAIT_MS
+  #define SIMPLETELNET_LINE_WAIT_MS    20    // writeWholeLines: longest wait for one client per write
+#endif
+#ifndef SIMPLETELNET_STALL_MS
+  #define SIMPLETELNET_STALL_MS        10000 // writeWholeLines: drop a client that takes nothing this long
+#endif
 #ifndef SIMPLETELNET_KEEPALIVE_MS
   #define SIMPLETELNET_KEEPALIVE_MS   1000
 #endif
@@ -308,15 +320,24 @@ class SimpleTelnet : public Stream {
   virtual size_t write(const uint8_t* buf, size_t size) override;
 
   /**
-   * @brief Line-atomic broadcast for a byte stream that is cut at line ends.
+   * @brief Line-atomic broadcast for a byte stream that arrives in pieces.
    *
-   * Like write(), but a client whose TCP send buffer cannot take the whole
-   * buffer gets none of it, and then nothing until the next '\n', so a slow
+   * Bytes are collected up to a '\n' and then sent as one write, so a slow
    * client loses whole lines instead of getting two half lines glued together
-   * (GH #715). Pass buffers that end at a '\n' where possible. A client with
-   * no send space at all still goes through the normal blocking write, so a
-   * dead peer is still detected and dropped. Skipped bytes count in txDropped.
-   * @return the most bytes any single client accepted.
+   * (GH #715). Pieces may be cut anywhere. The bytes themselves are not
+   * changed. Text without a line end (a prompt) goes out from loop() after
+   * SIMPLETELNET_LINE_IDLE_MS without new bytes, so feed the waiting bytes
+   * before you call loop(); otherwise a slow main loop cuts a line. A line longer than
+   * SIMPLETELNET_TX_LINE_LEN goes out in parts. Only when a client already has
+   * the first part of a line and cannot take the rest is the line cut; it is
+   * then closed with CR LF before the next line. An idle moment also ends the
+   * skipping of a cut line, so a lost binary reply never swallows the next one,
+   * and nothing is inserted in front of data without a line end.
+   *
+   * ESP8266: waits at most SIMPLETELNET_LINE_WAIT_MS per write for a client that takes
+   * nothing, and drops a client that took nothing for SIMPLETELNET_STALL_MS.
+   * Skipped bytes count in txDropped.
+   * @return size, or 0 when no client is connected.
    */
   size_t writeWholeLines(const uint8_t* buf, size_t size);
 
@@ -407,6 +428,10 @@ class SimpleTelnet : public Stream {
   // counted, not hidden. No retry, see the definition for why.
   size_t _writeToClient(uint8_t idx, const uint8_t* buf, size_t size);
 
+  // writeWholeLines: send the collected bytes to every client and empty the buffer.
+  // idle: no new bytes for a while, so this is a prompt or binary data and not a piece of a line.
+  void _sendCollected(bool idle = false);
+
   // -----------------------------------------------------------------------
   // Internal state
   // -----------------------------------------------------------------------
@@ -419,6 +444,13 @@ class SimpleTelnet : public Stream {
   uint8_t     _writeErrors[MAX_CLIENTS];        // consecutive write failures
   uint32_t    _txDropped[MAX_CLIENTS];          // bytes the TCP stack never took
   bool        _dropToEol[MAX_CLIENTS];          // writeWholeLines: skip until the next '\n'
+  bool        _midLine[MAX_CLIENTS];            // writeWholeLines: client has a line start without its end
+  bool        _stalled[MAX_CLIENTS];            // writeWholeLines: last write was refused
+  uint32_t    _stalledSince[MAX_CLIENTS];       // millis() of the first refused write in a row
+  uint8_t     _txLine[SIMPLETELNET_TX_LINE_LEN + 2]; // CR LF, then the collected bytes
+  uint16_t    _txLineLen;                       // collected bytes, without the CR LF in front
+  uint32_t    _txLineLastMs;                    // millis() of the last collected byte
+  bool        _txFed;                           // bytes came in since the last idle moment
 
   uint8_t     _connectedCount;
   uint16_t    _port;
@@ -460,7 +492,7 @@ class SimpleTelnet : public Stream {
    * @param idx          Slot index.
    * @param triggerEvent If true, fires onDisconnect callback.
    */
-  void _disconnectClient(uint8_t idx, bool triggerEvent);
+  void _disconnectClient(uint8_t idx, bool triggerEvent, bool waitForAcks = true);
 
   /**
    * @brief Periodic liveness check for all active slots.
