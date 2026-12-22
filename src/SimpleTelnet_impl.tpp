@@ -40,6 +40,14 @@ SimpleTelnet<MAX_CLIENTS>::SimpleTelnet(uint16_t port)
   memset(_writeErrors, 0, sizeof(_writeErrors));
   memset(_txDropped, 0, sizeof(_txDropped));
   memset(_dropToEol, 0, sizeof(_dropToEol));
+  memset(_midLine, 0, sizeof(_midLine));
+  memset(_stalled, 0, sizeof(_stalled));
+  memset(_stalledSince, 0, sizeof(_stalledSince));
+  _txLine[0] = '\r';
+  _txLine[1] = '\n';
+  _txLineLen = 0;
+  _txLineLastMs = 0;
+  _txFed = false;
   memset(_inputBuf, 0, sizeof(_inputBuf));
 }
 
@@ -83,6 +91,13 @@ template<uint8_t MAX_CLIENTS>
 void SimpleTelnet<MAX_CLIENTS>::loop() {
   _acceptNewClients();
   _checkKeepAlive();
+  if (_txFed && (uint32_t)(millis() - _txLineLastMs) >= SIMPLETELNET_LINE_IDLE_MS) {
+    // Data without a line end, such as a prompt or a bootloader reply: do not hold it back.
+    // Whatever comes next is new, so a client that lost a piece gets it again from here.
+    _txFed = false;
+    _sendCollected(true);
+    memset(_dropToEol, 0, sizeof(_dropToEol));
+  }
   if (_onInput) _processInput();
 }
 
@@ -232,6 +247,7 @@ size_t SimpleTelnet<MAX_CLIENTS>::write(uint8_t val) {
 template<uint8_t MAX_CLIENTS>
 size_t SimpleTelnet<MAX_CLIENTS>::write(const uint8_t* buf, size_t size) {
   if (_connectedCount == 0 || buf == nullptr || size == 0) return 0;
+  _sendCollected();                    // keep the order with writeWholeLines()
 
   // Broadcast: report the most any single client accepted. Returning the minimum
   // would let one stalled client mask delivery to the others, and the Stream
@@ -248,46 +264,78 @@ size_t SimpleTelnet<MAX_CLIENTS>::write(const uint8_t* buf, size_t size) {
 // -------------------------------------------------------------------------
 // writeWholeLines — line-atomic broadcast (GH #715, see the header)
 // -------------------------------------------------------------------------
+// Why collect instead of passing pieces on: a serial line arrives a few bytes at
+// a time. With TCP_NODELAY every piece becomes its own segment, and lwIP refuses
+// a write once its short segment queue is full, however much buffer space
+// availableForWrite() still reports. A line must therefore go out as one write.
 template<uint8_t MAX_CLIENTS>
 size_t SimpleTelnet<MAX_CLIENTS>::writeWholeLines(const uint8_t* buf, size_t size) {
-  if (_connectedCount == 0 || buf == nullptr || size == 0) return 0;
+  if (buf == nullptr || size == 0) return 0;
+  if (_connectedCount == 0) { _txLineLen = 0; return 0; }
 
-  size_t best = 0;
+  for (size_t k = 0; k < size; k++) {
+    _txLine[2 + _txLineLen++] = buf[k];
+    if (buf[k] == '\n' || _txLineLen == SIMPLETELNET_TX_LINE_LEN) _sendCollected();
+  }
+  _txLineLastMs = millis();
+  _txFed = true;
+  return size;
+}
+
+template<uint8_t MAX_CLIENTS>
+void SimpleTelnet<MAX_CLIENTS>::_sendCollected(bool idle) {
+  const size_t n = _txLineLen;
+  if (n == 0) return;
+  _txLineLen = 0;                      // first: a callback below may write again
+  const bool endsLine = (_txLine[2 + n - 1] == '\n');
+
   for (uint8_t i = 0; i < MAX_CLIENTS; i++) {
     if (!_clientActive[i]) continue;
-    const uint8_t* p = buf;
-    size_t n = size;
+
     if (_dropToEol[i]) {
-      // Still inside a line this client lost its start of: skip through its '\n'.
-      const uint8_t* nl = static_cast<const uint8_t*>(memchr(p, '\n', n));
-      if (nl == nullptr) { _txDropped[i] += (uint32_t)n; continue; }
-      const size_t skip = (size_t)(nl - p) + 1;
-      _txDropped[i] += (uint32_t)skip;
-      _dropToEol[i] = false;
-      p += skip;
-      n -= skip;
-      if (n == 0) continue;
-    }
-    const bool endsLine = (p[n - 1] == '\n');
-    const size_t room = _clients[i].availableForWrite();
-    if (room > 0 && room < n) {
-      // Not enough room for the whole piece: drop it rather than cut it.
+      // This client lost an earlier part of this line.
       _txDropped[i] += (uint32_t)n;
-      _dropToEol[i] = !endsLine;
+      if (endsLine) _dropToEol[i] = false;
       continue;
     }
-    // room >= n: fits without blocking. room == 0: normal blocking write, which
-    // keeps the dead-peer detection of _writeToClient (0 bytes -> write error).
-    const size_t sent = _writeToClient(i, p, n);
-    if (sent > 0 && sent < n) {
-      // Cut anyway (buffer freed only partly while blocking): end the half line
-      // so the next line does not glue onto it, and skip the rest of this one.
-      _clients[i].write(reinterpret_cast<const uint8_t*>("\r\n"), 2);
-      _dropToEol[i] = !endsLine;
+
+    // _midLine after a dropped line end means the client still holds a cut line:
+    // _stalled marks that case, and the CR LF in front closes it.
+    const bool closeCut = _midLine[i] && _stalled[i] && !idle;
+    const uint8_t* p = closeCut ? _txLine : _txLine + 2;
+    const size_t want = closeCut ? n + 2 : n;
+
+    size_t sent = 0;
+#if defined(ARDUINO_ARCH_ESP8266)
+    if ((size_t)_clients[i].availableForWrite() >= want) {
+      _clients[i].setTimeout(SIMPLETELNET_LINE_WAIT_MS);
+      sent = _clients[i].write(p, want);
+      _clients[i].setTimeout(_keepAliveInterval);
     }
-    if (sent > best) best = sent;
+#else
+    // availableForWrite() is not implemented for the ESP32 WiFiClient.
+    sent = _clients[i].write(p, want);
+#endif
+
+    if (sent == want) {
+      _midLine[i] = !endsLine && !idle;
+      _stalled[i] = false;
+      _writeErrors[i] = 0;
+      continue;
+    }
+
+    // Refused, or cut by the TCP stack: skip the rest of this line.
+    _txDropped[i] += (uint32_t)(want - sent < n ? want - sent : n);   // without the CR LF
+    if (sent > 0) _midLine[i] = true;
+    _dropToEol[i] = !endsLine;
+    const uint32_t now = millis();
+    if (!_stalled[i] || sent > 0) {
+      _stalled[i] = true;
+      _stalledSince[i] = now;
+    } else if ((uint32_t)(now - _stalledSince[i]) >= SIMPLETELNET_STALL_MS) {
+      _disconnectClient(i, true, false); // took nothing for this long: dead or hung peer
+    }
   }
-  return best;
 }
 
 // -------------------------------------------------------------------------
@@ -510,6 +558,8 @@ void SimpleTelnet<MAX_CLIENTS>::_connectClient(uint8_t idx, WiFiClient& c) {
   _clientActive[idx] = true;
   _writeErrors[idx] = 0;
   _dropToEol[idx] = false;
+  _midLine[idx] = false;
+  _stalled[idx] = false;
   _connectedCount++;
   _drainClient(idx);                           // flush telnet negotiation
   if (_onConnect) _onConnect(_ip[idx]);
@@ -522,10 +572,20 @@ void SimpleTelnet<MAX_CLIENTS>::_connectClient(uint8_t idx, WiFiClient& c) {
 }
 
 template<uint8_t MAX_CLIENTS>
-void SimpleTelnet<MAX_CLIENTS>::_disconnectClient(uint8_t idx, bool triggerEvent) {
+void SimpleTelnet<MAX_CLIENTS>::_disconnectClient(uint8_t idx, bool triggerEvent, bool waitForAcks) {
   if (!_clientActive[idx]) return;
-  _drainClient(idx);
-  _clients[idx].stop();
+  if (waitForAcks) {
+    _drainClient(idx);
+    _clients[idx].stop();
+  } else {
+    // A peer that takes nothing never ACKs either: the drain (1000 ms) and the
+    // default stop() (300 ms) would hold up the caller for nothing.
+#if defined(ARDUINO_ARCH_ESP8266)
+    _clients[idx].stop(1);
+#else
+    _clients[idx].stop();
+#endif
+  }
   if (triggerEvent && _onDisconnect) _onDisconnect(_ip[idx]);
   _ip[idx][0] = '\0';
   _clientActive[idx] = false;
